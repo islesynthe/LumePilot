@@ -1,5 +1,17 @@
 # LumePilot Distribution Changelog
 
+## 2026-10-26 — Legacy R64 Internal Preview Resource Patch
+
+- Product `0.10.0`; Global Build `129`; channel `PREVIEW`; target `legacy-macos11 / darwin / x64`.
+- Resource `legacy-rb64`; embedded baseline `R63`; shell bounds `129 / 129`; Resource schema contract `19`.
+- Source SHA: `22e59e0ae2057200bb3c96eba33ae3c60d6c4706` (clean).
+- TEST signer: `lumepilot-resource-test-2026-01`.
+- Manifest SHA-256: `e3933d6970e8734815df8f9efec99a604d96964aba1b1157f046d4876590ed88`.
+- Signature SHA-256: `164023b53b63bf0f8da358734eb59a14eb94aca978bd0261ee1ee5aea7db18ad`.
+- Local signature, source marker, 36 objects and Build129/R63 compatibility: PASS (`resourceUpdateAvailable`).
+- Includes the guarded old Cloud connection retirement fix. OS11 physical activation and residual-isolation acceptance remain pending.
+- Internal TEST Resource only. Production and Supported resources are unchanged; existing CAS objects are retained.
+
 ## 2026-10-15 — Legacy R55 Internal Preview Resource Patch
 
 - Product: `0.10.0`; Shell Build: `127`; channel: `PREVIEW`.
