@@ -1,5 +1,17 @@
 # LumePilot Distribution Changelog
 
+## 2026-10-31 — Legacy R71 Internal Preview Resource Patch
+
+- Product `0.10.1`; Global Build `136`; channel `PREVIEW`; target `legacy-macos11 / darwin / x64`.
+- Resource `legacy-rb71`; embedded baseline `R70`; shell bounds `136 / 136`; Resource schema contract `19`.
+- Source SHA: `d6cbded1575e6e711092e67a8e96060fb39dd2b3` (clean).
+- TEST signer: `lumepilot-resource-test-2026-01` (existing Ed25519 identity).
+- Manifest SHA-256: `4628de035679aa9b6e03b7f056598c8a1509b653776a518021833ebd9f5ffb45`.
+- Signature SHA-256: `585a7b9dad2a7f0e8690e44d4ad42d69ebdf027421c042b63f142cc2d4f87a62`.
+- Local signature, source marker, all 35 objects and Build136/R70 compatibility: PASS (`resourceUpdateAvailable`). Build135 and earlier shells are outside the declared bounds.
+- Internal TEST Resource only. Supported and Production resources are unchanged; existing CAS objects are retained. OS11 activation remains pending.
+
+
 ## 2026-10-26 — Legacy R64 Internal Preview Resource Patch
 
 - Product `0.10.0`; Global Build `129`; channel `PREVIEW`; target `legacy-macos11 / darwin / x64`.
