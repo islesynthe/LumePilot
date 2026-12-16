@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "productVersion": "0.19.3",
+  "build": 195,
+  "releaseChannel": "PREVIEW",
+  "resourceRevision": 103,
+  "authorityFingerprint": "lumepilot-renderer-authority:0.19.3:195:PREVIEW"
+}
