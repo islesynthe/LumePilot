@@ -3,6 +3,7 @@ set -euo pipefail
 # LumePilot VPS installation. All release content is verified before initial activation.
 NODE_VERSION='24.15.0'
 NODE_SHA256='472655581fb851559730c48763e0c9d3bc25975c59d518003fc0849d3e4ba0f6'
+NODE_SIZE='31164460'
 CHANNEL='https://update.isynthe.com/test/workers/vps/sync-lite'
 RELEASE_ROOT='/opt/lumepilot'
 DATA_ROOT='/var/lib/lumepilot'
@@ -15,6 +16,11 @@ PORT=443
 HOST=''
 ACTION='install'
 FROM_DIR=''
+# --machine adds `LPVPS1 ` lines for the desktop app; without it the messages and exit codes are the same.
+MACHINE=0
+NODE_ARCHIVE=''
+STEP=''
+DOWNLOAD_PID=''
 while (($#)); do
   case "$1" in
     --host) HOST="${2:?missing host}"; shift 2 ;;
@@ -22,19 +28,35 @@ while (($#)); do
     --new-pairing) ACTION='new-pairing'; shift ;;
     --repair) ACTION='repair'; shift ;;
     --from-dir) FROM_DIR="${2:?missing release directory}"; shift 2 ;;
+    --machine) MACHINE=1; shift ;;
+    --node-archive) NODE_ARCHIVE="${2:?missing Node archive}"; shift 2 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
+# Process events drive the app's progress display only; `result=` lines are the outcome.
+machine() { if ((MACHINE)); then printf 'LPVPS1 %s\n' "$*"; fi; }
+step() { STEP=$1; machine "step=$1 state=start${3:+ $3}"; printf '==> %s\n' "$2"; }
+# Called only after the action really finished.
+ok() { machine "step=$STEP state=done${2:+ $2}"; printf '    %s\n' "$1"; STEP=''; }
+fail() { machine "error=$1${3:+ $3}"; printf '%s\n' "$2" >&2; exit 1; }
+
 [[ $(id -u) == 0 ]] || { printf '%s\n' 'Run as root.' >&2; exit 1; }
-[[ $(uname -m) == x86_64 ]] || { printf '%s\n' 'Requires x86_64.' >&2; exit 1; }
+step check.arch 'Checking the processor architecture'
+[[ $(uname -m) == x86_64 ]] || fail unsupported 'Requires x86_64.'
+ok 'x86_64'
+step check.system 'Checking the operating system'
 [[ -r /etc/os-release ]] || exit 1
 . /etc/os-release
-[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || { printf '%s\n' 'Requires Ubuntu 24.04.' >&2; exit 1; }
-for command in curl openssl tar xz sha256sum systemctl useradd id install chown chmod base64 mktemp cut ln mv cp rm ls grep sleep flock; do
-  command -v "$command" >/dev/null || { printf 'Missing dependency: %s\n' "$command" >&2; exit 1; }
+[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || fail unsupported 'Requires Ubuntu 24.04.'
+ok 'Ubuntu 24.04'
+step check.commands 'Checking required commands'
+for command in curl openssl tar xz sha256sum systemctl useradd id install chown chmod base64 mktemp cut ln mv cp rm ls grep sleep flock stat df readlink dirname; do
+  command -v "$command" >/dev/null || fail missing_dependency "Missing dependency: $command" "name=$command"
 done
+ok 'All required commands are present'
+step check.existing 'Checking for an existing installation'
 exec 9>"$LOCK_FILE"
-flock -n 9 || { printf '%s\n' 'Another LumePilot installation is running (cloud-init may still be installing). Wait for it to finish.' >&2; exit 1; }
+flock -n 9 || fail busy 'Another LumePilot installation is running (cloud-init may still be installing). Wait for it to finish.'
 
 port_is_free() { # node port
   "$1" --input-type=module - "$2" <<'NODE'
@@ -43,6 +65,36 @@ const server = createServer();
 server.once('error', () => process.exit(1));
 server.listen(Number(process.argv[2]), () => server.close(() => process.exit(0)));
 NODE
+}
+# Downloads in the background and reports the size of the file really written. Stalled or unreachable sources
+# give up, so the other source (or the app) can take over.
+report_bytes() {
+  local size
+  size=$(stat -c %s "$TEMP/$ARCHIVE" 2>/dev/null || true)
+  [[ -n "$size" ]] || return 0
+  if ((MACHINE)); then machine "progress=runtime.download bytes=$size total=$NODE_SIZE"
+  elif [[ -t 1 ]]; then printf '\r    %s.%s MB / %s.%s MB' $((size / 1048576)) $((size % 1048576 * 10 / 1048576)) $((NODE_SIZE / 1048576)) $((NODE_SIZE % 1048576 * 10 / 1048576))
+  fi
+}
+download_runtime() { # url
+  local status=0
+  rm -f -- "$TEMP/$ARCHIVE"
+  # 9>&- keeps the background download from holding the installation lock.
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 20480 --speed-time 60 "$1" -o "$TEMP/$ARCHIVE" 9>&- &
+  DOWNLOAD_PID=$!
+  while kill -0 "$DOWNLOAD_PID" 2>/dev/null; do report_bytes; sleep 1; done
+  wait "$DOWNLOAD_PID" || status=$?
+  DOWNLOAD_PID=''
+  if ((status == 0)); then report_bytes; fi
+  if ((!MACHINE)) && [[ -t 1 ]]; then printf '\n'; fi
+  return "$status"
+}
+require_space() { # directory MiB
+  local available
+  available=$(df -Pk "$1" | { read -r _; read -r _ _ _ free _; printf '%s' "$free"; })
+  [[ "$available" =~ ^[0-9]+$ ]] || fail disk_space "Could not read the free space of $1."
+  ((available >= $2 * 1024)) || fail disk_space "Not enough free space in $1: $2 MiB are required." "required=$2"
+  FREE_MIB=$((available / 1024))
 }
 # The listener on the port must present this installation's certificate. Mode "request" also asks the host API,
 # which answers 401 without a credential. The server records any HTTP request as served, which blocks --repair,
@@ -97,14 +149,18 @@ remove_incomplete_install() {
   rm -rf -- "$RELEASE_ROOT" "$DATA_ROOT" || return 1
   rm -f -- "$MARKER"
 }
+current_release() { local link; link=$(readlink "$RELEASE_ROOT/current" 2>/dev/null || true); printf '%s' "${link##*/}"; }
 report_kept_install() {
+  machine 'error=unfinished_kept'
   printf 'An unfinished installation could not be removed safely; nothing more was deleted. Back up %s, check %s and %s, and remove them and %s only after confirming they hold no data you need.\n' "$DATA_ROOT" "$RELEASE_ROOT" "$UNIT" "$MARKER" >&2
 }
 
+FOUND='none'
 if [[ -e "$MARKER" ]]; then
   [[ "$ACTION" == install ]] || { printf '%s\n' 'The first installation did not finish. Run the installer again without --repair or --new-pairing.' >&2; exit 1; }
   remove_incomplete_install || { report_kept_install; exit 1; }
   printf '%s\n' 'Removed the files of an earlier unfinished installation.'
+  FOUND='cleaned'
 fi
 if [[ "$ACTION" == repair ]]; then
   [[ -L "$RELEASE_ROOT/current" && -L "$RELEASE_ROOT/previous" && -f "$DATA_ROOT/host/host.json" && -x "$RELEASE_ROOT/node/bin/node" ]] || { printf '%s\n' 'A direct previous release is required.' >&2; exit 1; }
@@ -122,6 +178,7 @@ REPAIR
 fi
 if [[ "$ACTION" == new-pairing ]]; then
   [[ -L "$RELEASE_ROOT/current" && -f "$DATA_ROOT/host/host.json" && -x "$RELEASE_ROOT/node/bin/node" ]] || { printf '%s\n' 'Valid existing installation required.' >&2; exit 1; }
+  ok 'Existing installation found' 'found=found'
   read_host
   systemctl stop lumepilot.service
   trap 'systemctl start lumepilot.service || true' EXIT
@@ -144,34 +201,53 @@ NODE
   trap - EXIT
   if ! wait_for_service "$RELEASE_ROOT/node/bin/node" "$HOST_PORT" "$HOST_PIN" "$HOST_AUTHORITY" handshake; then
     report_not_ready "$HOST_PORT"
-    printf '%s\n' 'No pairing code was issued. Fix the cause above and run --new-pairing again.' >&2
-    exit 1
+    fail existing_not_ready 'No pairing code was issued. Fix the cause above and run --new-pairing again.'
   fi
-  printf 'Pairing code (keep private): %s\n' "$PAIR_CODE"
+  if ((MACHINE)); then
+    machine "result=new-pairing port=$HOST_PORT pin=$HOST_PIN"
+    machine "pairing=$PAIR_CODE"
+  else printf 'Pairing code (keep private): %s\n' "$PAIR_CODE"; fi
   exit 0
 fi
 if [[ -L "$RELEASE_ROOT/current" && -f "$DATA_ROOT/host/host.json" && -x "$RELEASE_ROOT/node/bin/node" ]]; then
+  ok 'Existing installation found' 'found=found'
   read_host
+  step install.start 'Starting the existing service'
   systemctl enable --now lumepilot.service
+  ok 'Started'
+  step install.health 'Checking the service'
   if ! wait_for_service "$RELEASE_ROOT/node/bin/node" "$HOST_PORT" "$HOST_PIN" "$HOST_AUTHORITY" handshake; then
     report_not_ready "$HOST_PORT"
-    printf '%s\n' 'The existing installation was kept unchanged. Fix the cause and run the installer again; --repair applies only to an update that never answered a request.' >&2
-    exit 1
+    fail existing_not_ready 'The existing installation was kept unchanged. Fix the cause and run the installer again; --repair applies only to an update that never answered a request.'
   fi
+  ok 'The service is running'
   printf '%s\n' 'Existing installation retained; updates use the service updater.'
   printf '%s\n' 'To pair a device again, run this installer with --new-pairing.'
+  if ((MACHINE)); then
+    PAIRED=$("$RELEASE_ROOT/node/bin/node" -e 'const h=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(h.adminCredentialSha256?"1":"0")' "$DATA_ROOT/host/host.json")
+    machine "result=retained release=$(current_release) port=$HOST_PORT authority=$HOST_AUTHORITY pin=$HOST_PIN paired=$PAIRED"
+  fi
   exit 0
 fi
 if [[ -e "$RELEASE_ROOT" || -L "$RELEASE_ROOT" || -e "$DATA_ROOT" || -L "$DATA_ROOT" ]]; then
+  machine 'error=unknown_existing'
   printf 'Unknown or partial existing installation; refusing to overwrite. Back up %s, check it and %s, and move them away only after confirming they hold no data you need.\n' "$DATA_ROOT" "$RELEASE_ROOT" >&2; exit 1
 fi
-[[ ! -e "$UNIT" && ! -L "$UNIT" ]] || { printf 'An existing service definition needs manual inspection: %s\n' "$UNIT" >&2; exit 1; }
+[[ ! -e "$UNIT" && ! -L "$UNIT" ]] || { machine 'error=unknown_existing'; printf 'An existing service definition needs manual inspection: %s\n' "$UNIT" >&2; exit 1; }
+case "$FOUND" in cleaned) ok 'Removed an earlier unfinished installation' 'found=cleaned' ;; *) ok 'No existing installation' 'found=none' ;; esac
 [[ -n "$HOST" && "$PORT" =~ ^[0-9]+$ ]] && ((PORT >= 1 && PORT <= 65535)) || { printf '%s\n' 'Use --host <IPv4 or DNS name> [--port <1-65535>].' >&2; exit 1; }
+step check.space 'Checking disk space'
 TEMP=$(mktemp -d)
 CREATING=0
 finish_install() {
   local status=$?
   set +e
+  # A closed connection must not stop the rollback and cleanup half way.
+  trap '' PIPE
+  # Output the closed connection refused stays buffered (bash 3.2) and would surface inside the next `$(...)`,
+  # where the safety checks below would read it as data. Drop it first.
+  if ((status != 0)) && ! printf '\n' 2>/dev/null; then exec >/dev/null 2>&1; printf '\n'; fi
+  if [[ -n "$DOWNLOAD_PID" ]]; then kill "$DOWNLOAD_PID" 2>/dev/null; wait "$DOWNLOAD_PID" 2>/dev/null; fi
   if ((status != 0 && CREATING == 1)); then
     if remove_incomplete_install; then printf '%s\n' 'The unfinished installation was removed. Fix the cause above and run the installer again.' >&2
     else report_kept_install; fi
@@ -180,14 +256,40 @@ finish_install() {
   exit "$status"
 }
 trap finish_install EXIT
-trap 'exit 1' HUP INT TERM
+trap 'exit 1' HUP INT TERM PIPE
+# Node 24 for linux-x64 unpacks to about 210 MiB next to its 30 MiB archive.
+require_space "$TEMP" 320
+FREE_TEMP=$FREE_MIB
+require_space "$(dirname "$RELEASE_ROOT")" 256
+require_space "$(dirname "$DATA_ROOT")" 64
+ok "$FREE_TEMP MiB free for temporary files" "free=$FREE_TEMP"
+step runtime.version 'Selecting the Node.js version'
 ARCHIVE="node-v${NODE_VERSION}-linux-x64.tar.xz"
-if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "https://nodejs.org/dist/v${NODE_VERSION}/${ARCHIVE}" -o "$TEMP/$ARCHIVE"; then
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "https://npmmirror.com/mirrors/node/v${NODE_VERSION}/${ARCHIVE}" -o "$TEMP/$ARCHIVE" || { printf '%s\n' 'Node download failed from nodejs.org and npmmirror; restore network access and retry.' >&2; exit 1; }
+ok "Node.js $NODE_VERSION (used by LumePilot only)" "version=$NODE_VERSION"
+if [[ -n "$NODE_ARCHIVE" ]]; then
+  cp -- "$NODE_ARCHIVE" "$TEMP/$ARCHIVE" || fail node_digest 'The supplied Node archive could not be read.'
+else
+  step runtime.download "Downloading Node.js $NODE_VERSION from nodejs.org" 'source=nodejs.org'
+  SOURCE='nodejs.org'
+  if ! download_runtime "https://nodejs.org/dist/v${NODE_VERSION}/${ARCHIVE}"; then
+    SOURCE='npmmirror.com'
+    machine 'step=runtime.download state=retry source=npmmirror.com'
+    printf '    %s\n' 'Trying npmmirror.com'
+    download_runtime "https://npmmirror.com/mirrors/node/v${NODE_VERSION}/${ARCHIVE}" || fail node_download 'Node download failed from nodejs.org and npmmirror; restore network access and retry.'
+  fi
+  ok "Downloaded from $SOURCE" "source=$SOURCE"
 fi
-printf '%s  %s\n' "$NODE_SHA256" "$TEMP/$ARCHIVE" | sha256sum --check --status || { printf '%s\n' 'Node digest mismatch.' >&2; exit 1; }
-tar -xJf "$TEMP/$ARCHIVE" -C "$TEMP"
+step runtime.digest 'Verifying the Node.js archive'
+printf '%s  %s\n' "$NODE_SHA256" "$TEMP/$ARCHIVE" | sha256sum --check --status || fail node_digest 'Node digest mismatch.'
+ok 'SHA-256 matches'
+step runtime.extract 'Unpacking Node.js'
+tar -xJf "$TEMP/$ARCHIVE" -C "$TEMP" || fail node_unusable 'The Node.js archive could not be unpacked.'
+ok 'Unpacked'
+step runtime.verify 'Verifying Node.js'
 NODE="$TEMP/node-v${NODE_VERSION}-linux-x64/bin/node"
+[[ "$("$NODE" --version)" == "v$NODE_VERSION" ]] || fail node_unusable 'The downloaded Node.js does not run or has another version.'
+ok "v$NODE_VERSION" "version=v$NODE_VERSION"
+step install.port 'Checking the service port'
 "$NODE" --input-type=module - "$HOST" "$PORT" <<'NODE'
 import { isIP } from 'node:net';
 const [, , host, port] = process.argv;
@@ -203,35 +305,41 @@ if (url.host !== authority) {
   process.exit(1);
 }
 NODE
-port_is_free "$NODE" "$PORT" || { printf "Port %s is already in use. No service was stopped or changed. Choose another port with --port, or free it yourself (see: ss -ltnp 'sport = :%s').\n" "$PORT" "$PORT" >&2; exit 1; }
+port_is_free "$NODE" "$PORT" || { machine "error=port_in_use port=$PORT"; printf "Port %s is already in use. No service was stopped or changed. Choose another port with --port, or free it yourself (see: ss -ltnp 'sport = :%s').\n" "$PORT" "$PORT" >&2; exit 1; }
+ok "Port $PORT is available" "port=$PORT"
+step install.release 'Verifying the installation files'
 mkdir -p "$TEMP/release/objects"
 base64 --decode > "$TEMP/bootstrap.mjs" <<'BOOTSTRAP'
 Ly8gY2xvdWRmbGFyZS9sdW1lcGlsb3QtY2xvdWQvc3JjL3Zwcy9ib290c3RyYXBWZXJpZmllci50cwppbXBvcnQgeyByZWFkRmlsZSwgd3JpdGVGaWxlIH0gZnJvbSAibm9kZTpmcy9wcm9taXNlcyI7CmltcG9ydCB7IGpvaW4gfSBmcm9tICJub2RlOnBhdGgiOwoKLy8gY2xvdWRmbGFyZS9sdW1lcGlsb3QtY2xvdWQvc3JjL3NlbGZVcGRhdGUvcmVsZWFzZUNvbnRyYWN0LnRzCnZhciBXT1JLRVJfUFJPVE9DT0wgPSAic3luYy1saXRlLzEiOwp2YXIgV09SS0VSX01PRFVMRV9OQU1FID0gImluZGV4LmpzIjsKdmFyIFdPUktFUl9SRUxFQVNFX1BST0RVQ1QgPSAibHVtZXBpbG90LXN5bmMtbGl0ZS13b3JrZXIiOwp2YXIgVlBTX1NFUlZFUl9CSU5ESU5HX0NPTlRSQUNUID0gMTAwMTsKdmFyIFNFTEZfVVBEQVRFX0JBU0VMSU5FX01JR1JBVElPTiA9ICIwMDE3X3dvcmtlcl9zZWxmX3VwZGF0ZS5zcWwiOwp2YXIgV09SS0VSX1JFTEVBU0VfQ0hBTk5FTCA9IE9iamVjdC5mcmVlemUoewogIGNoYW5uZWw6ICJ0ZXN0IiwKICBiYXNlVXJsOiAiaHR0cHM6Ly91cGRhdGUuaXN5bnRoZS5jb20vdGVzdC93b3JrZXJzL2Nsb3VkZmxhcmUvc3luYy1saXRlLyIsCiAgdHJ1c3RlZEtleXM6IE9iamVjdC5mcmVlemUoewogICAgImx1bWVwaWxvdC1yZXNvdXJjZS10ZXN0LTIwMjYtMDEiOiAiTUNvd0JRWURLMlZ3QXlFQXlPbTFaWEVDMENrdk9KS2dOMWlVK3J2N0V6MnFjUXNmbnFuTFNpS0ZCQ3M9IgogIH0pCn0pOwp2YXIgVlBTX1NFUlZFUl9SRUxFQVNFX0NIQU5ORUwgPSBPYmplY3QuZnJlZXplKHsKICBjaGFubmVsOiAidGVzdC12cHMiLAogIGJhc2VVcmw6ICJodHRwczovL3VwZGF0ZS5pc3ludGhlLmNvbS90ZXN0L3dvcmtlcnMvdnBzL3N5bmMtbGl0ZS8iLAogIHRydXN0ZWRLZXlzOiBXT1JLRVJfUkVMRUFTRV9DSEFOTkVMLnRydXN0ZWRLZXlzCn0pOwp2YXIgcmVsZWFzZUFydGlmYWN0UGF0aCA9IChzaGEyNTYpID0+IGBvYmplY3RzLyR7c2hhMjU2fS53b3JrZXIuanNvbmA7CnZhciByZWxlYXNlTWlncmF0aW9uc1BhdGggPSAoc2hhMjU2KSA9PiBgb2JqZWN0cy8ke3NoYTI1Nn0ubWlncmF0aW9ucy5qc29uYDsKdmFyIFJFTEVBU0VfTElNSVRTID0gT2JqZWN0LmZyZWV6ZSh7CiAgbWFuaWZlc3RCeXRlczogMTYgKiAxMDI0LAogIHNpZ25hdHVyZUJ5dGVzOiA0ICogMTAyNCwKICBhcnRpZmFjdEJ5dGVzOiA0ICogMTAyNCAqIDEwMjQsCiAgbWlncmF0aW9uc0J5dGVzOiAxMDI0ICogMTAyNAp9KTsKdmFyIFdvcmtlclJlbGVhc2VFcnJvciA9IGNsYXNzIGV4dGVuZHMgRXJyb3IgewogIGNvbnN0cnVjdG9yKGNvZGUsIG1lc3NhZ2UpIHsKICAgIHN1cGVyKG1lc3NhZ2UpOwogICAgdGhpcy5jb2RlID0gY29kZTsKICB9Cn07CnZhciBTSEEyNTYgPSAvXlswLTlhLWZdezY0fSQvOwp2YXIgTUlHUkFUSU9OX05BTUUgPSAvXlxkezR9X1thLXowLTlfXStcLnNxbCQvOwp2YXIgaXNSZWNvcmQgPSAodmFsdWUpID0+IHR5cGVvZiB2YWx1ZSA9PT0gIm9iamVjdCIgJiYgdmFsdWUgIT09IG51bGwgJiYgIUFycmF5LmlzQXJyYXkodmFsdWUpOwp2YXIgaGFzRXhhY3RLZXlzID0gKHZhbHVlLCBrZXlzKSA9PiBPYmplY3Qua2V5cyh2YWx1ZSkuc29ydCgpLmpvaW4oInwiKSA9PT0gWy4uLmtleXNdLnNvcnQoKS5qb2luKCJ8Iik7CnZhciBwb3NpdGl2ZUludGVnZXIgPSAodmFsdWUpID0+IE51bWJlci5pc1NhZmVJbnRlZ2VyKHZhbHVlKSAmJiB2YWx1ZSA+PSAxOwpmdW5jdGlvbiBjYW5vbmljYWxKc29uKHZhbHVlKSB7CiAgaWYgKHZhbHVlID09PSBudWxsIHx8IHR5cGVvZiB2YWx1ZSA9PT0gInN0cmluZyIgfHwgdHlwZW9mIHZhbHVlID09PSAiYm9vbGVhbiIpIHJldHVybiBKU09OLnN0cmluZ2lmeSh2YWx1ZSk7CiAgaWYgKHR5cGVvZiB2YWx1ZSA9PT0gIm51bWJlciIgJiYgTnVtYmVyLmlzRmluaXRlKHZhbHVlKSkgcmV0dXJuIEpTT04uc3RyaW5naWZ5KHZhbHVlKTsKICBpZiAoQXJyYXkuaXNBcnJheSh2YWx1ZSkpIHJldHVybiBgWyR7dmFsdWUubWFwKGNhbm9uaWNhbEpzb24pLmpvaW4oIiwiKX1dYDsKICBpZiAoaXNSZWNvcmQodmFsdWUpKSByZXR1cm4gYHske09iamVjdC5rZXlzKHZhbHVlKS5zb3J0KCkubWFwKChrZXkpID0+IGAke0pTT04uc3RyaW5naWZ5KGtleSl9OiR7Y2Fub25pY2FsSnNvbih2YWx1ZVtrZXldKX1gKS5qb2luKCIsIil9fWA7CiAgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcigiTUFOSUZFU1RfSU5WQUxJRCIsICJSZWxlYXNlIG1ldGFkYXRhIG11c3QgY29udGFpbiBKU09OIHZhbHVlcyBvbmx5LiIpOwp9CmFzeW5jIGZ1bmN0aW9uIHNoYTI1NkhleE9mKGJ5dGVzKSB7CiAgY29uc3QgZGlnZXN0ID0gYXdhaXQgY3J5cHRvLnN1YnRsZS5kaWdlc3QoIlNIQS0yNTYiLCBieXRlcyk7CiAgcmV0dXJuIFsuLi5uZXcgVWludDhBcnJheShkaWdlc3QpXS5tYXAoKHBhcnQpID0+IHBhcnQudG9TdHJpbmcoMTYpLnBhZFN0YXJ0KDIsICIwIikpLmpvaW4oIiIpOwp9CnZhciBmcm9tQmFzZTY0ID0gKHZhbHVlKSA9PiBVaW50OEFycmF5LmZyb20oYXRvYih2YWx1ZSksIChjaGFyKSA9PiBjaGFyLmNoYXJDb2RlQXQoMCkpOwp2YXIgcGFyc2VKc29uID0gKGJ5dGVzLCBjb2RlKSA9PiB7CiAgdHJ5IHsKICAgIHJldHVybiBKU09OLnBhcnNlKG5ldyBUZXh0RGVjb2RlcigidXRmLTgiLCB7IGZhdGFsOiB0cnVlIH0pLmRlY29kZShieXRlcykpOwogIH0gY2F0Y2ggewogICAgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcihjb2RlLCAiUmVsZWFzZSBvYmplY3QgaXMgbm90IHZhbGlkIFVURi04IEpTT04uIik7CiAgfQp9OwpmdW5jdGlvbiBwYXJzZVJlbGVhc2VNYW5pZmVzdCh2YWx1ZSkgewogIGNvbnN0IGJhZCA9IChmaWVsZCkgPT4gewogICAgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcigiTUFOSUZFU1RfSU5WQUxJRCIsIGBSZWxlYXNlIG1hbmlmZXN0IGZpZWxkIGlzIGludmFsaWQ6ICR7ZmllbGR9YCk7CiAgfTsKICBpZiAoIWlzUmVjb3JkKHZhbHVlKSB8fCAhaGFzRXhhY3RLZXlzKHZhbHVlLCBbCiAgICAic2NoZW1hVmVyc2lvbiIsCiAgICAicHJvZHVjdCIsCiAgICAiY2hhbm5lbCIsCiAgICAid29ya2VyUmV2aXNpb24iLAogICAgIm1pbmltdW1Tb3VyY2VSZXZpc2lvbiIsCiAgICAicHJvdG9jb2wiLAogICAgImJpbmRpbmdDb250cmFjdCIsCiAgICAiY29tcGF0aWJpbGl0eURhdGUiLAogICAgImFydGlmYWN0IiwKICAgICJtaWdyYXRpb25zIgogIF0pKSByZXR1cm4gYmFkKCJmaWVsZHMiKTsKICBpZiAodmFsdWUuc2NoZW1hVmVyc2lvbiAhPT0gMSkgYmFkKCJzY2hlbWFWZXJzaW9uIik7CiAgaWYgKHZhbHVlLnByb2R1Y3QgIT09IFdPUktFUl9SRUxFQVNFX1BST0RVQ1QpIGJhZCgicHJvZHVjdCIpOwogIGlmICh0eXBlb2YgdmFsdWUuY2hhbm5lbCAhPT0gInN0cmluZyIpIGJhZCgiY2hhbm5lbCIpOwogIGlmICghcG9zaXRpdmVJbnRlZ2VyKHZhbHVlLndvcmtlclJldmlzaW9uKSkgYmFkKCJ3b3JrZXJSZXZpc2lvbiIpOwogIGlmICghcG9zaXRpdmVJbnRlZ2VyKHZhbHVlLm1pbmltdW1Tb3VyY2VSZXZpc2lvbikpIGJhZCgibWluaW11bVNvdXJjZVJldmlzaW9uIik7CiAgaWYgKHZhbHVlLnByb3RvY29sICE9PSBXT1JLRVJfUFJPVE9DT0wpIGJhZCgicHJvdG9jb2wiKTsKICBpZiAoIXBvc2l0aXZlSW50ZWdlcih2YWx1ZS5iaW5kaW5nQ29udHJhY3QpKSBiYWQoImJpbmRpbmdDb250cmFjdCIpOwogIGlmICh0eXBlb2YgdmFsdWUuY29tcGF0aWJpbGl0eURhdGUgIT09ICJzdHJpbmciIHx8ICEvXlxkezR9LVxkezJ9LVxkezJ9JC8udGVzdCh2YWx1ZS5jb21wYXRpYmlsaXR5RGF0ZSkpIGJhZCgiY29tcGF0aWJpbGl0eURhdGUiKTsKICBjb25zdCBvYmplY3QgPSAoZW50cnksIGtleXMsIGxpbWl0KSA9PiBpc1JlY29yZChlbnRyeSkgJiYgaGFzRXhhY3RLZXlzKGVudHJ5LCBrZXlzKSAmJiB0eXBlb2YgZW50cnkuc2hhMjU2ID09PSAic3RyaW5nIiAmJiBTSEEyNTYudGVzdChlbnRyeS5zaGEyNTYpICYmIHBvc2l0aXZlSW50ZWdlcihlbnRyeS5zaXplKSAmJiBlbnRyeS5zaXplIDw9IGxpbWl0OwogIGlmICghb2JqZWN0KHZhbHVlLmFydGlmYWN0LCBbInNoYTI1NiIsICJzaXplIl0sIFJFTEVBU0VfTElNSVRTLmFydGlmYWN0Qnl0ZXMpKSBiYWQoImFydGlmYWN0Iik7CiAgaWYgKCFvYmplY3QodmFsdWUubWlncmF0aW9ucywgWyJzaGEyNTYiLCAic2l6ZSIsICJjb3VudCJdLCBSRUxFQVNFX0xJTUlUUy5taWdyYXRpb25zQnl0ZXMpIHx8ICFwb3NpdGl2ZUludGVnZXIodmFsdWUubWlncmF0aW9ucy5jb3VudCkpIGJhZCgibWlncmF0aW9ucyIpOwogIHJldHVybiB2YWx1ZTsKfQphc3luYyBmdW5jdGlvbiB2ZXJpZnlTaWduZWRSZWxlYXNlKG1hbmlmZXN0Qnl0ZXMsIGVudmVsb3BlQnl0ZXMsIGNoYW5uZWwpIHsKICBjb25zdCByZWplY3QgPSAod2h5KSA9PiB7CiAgICB0aHJvdyBuZXcgV29ya2VyUmVsZWFzZUVycm9yKCJTSUdOQVRVUkVfSU5WQUxJRCIsIGBSZWxlYXNlIHNpZ25hdHVyZSByZWplY3RlZDogJHt3aHl9YCk7CiAgfTsKICBjb25zdCBlbnZlbG9wZSA9IHBhcnNlSnNvbihlbnZlbG9wZUJ5dGVzLCAiU0lHTkFUVVJFX0lOVkFMSUQiKTsKICBpZiAoIWlzUmVjb3JkKGVudmVsb3BlKSB8fCAhaGFzRXhhY3RLZXlzKGVudmVsb3BlLCBbInNjaGVtYVZlcnNpb24iLCAiYWxnb3JpdGhtIiwgImtleUlkIiwgIm1hbmlmZXN0U2hhMjU2IiwgInNpZ25hdHVyZUJhc2U2NCJdKSB8fCBlbnZlbG9wZS5zY2hlbWFWZXJzaW9uICE9PSAxIHx8IGVudmVsb3BlLmFsZ29yaXRobSAhPT0gImVkMjU1MTkiIHx8IHR5cGVvZiBlbnZlbG9wZS5rZXlJZCAhPT0gInN0cmluZyIgfHwgdHlwZW9mIGVudmVsb3BlLm1hbmlmZXN0U2hhMjU2ICE9PSAic3RyaW5nIiB8fCB0eXBlb2YgZW52ZWxvcGUuc2lnbmF0dXJlQmFzZTY0ICE9PSAic3RyaW5nIikgcmV0dXJuIHJlamVjdCgiZW52ZWxvcGUiKTsKICBpZiAoIU9iamVjdC5wcm90b3R5cGUuaGFzT3duUHJvcGVydHkuY2FsbChjaGFubmVsLnRydXN0ZWRLZXlzLCBlbnZlbG9wZS5rZXlJZCkpIHJldHVybiByZWplY3QoInVua25vd24ga2V5Iik7CiAgY29uc3QgcmF3ID0gcGFyc2VKc29uKG1hbmlmZXN0Qnl0ZXMsICJNQU5JRkVTVF9JTlZBTElEIik7CiAgY29uc3QgY2Fub25pY2FsID0gbmV3IFRleHRFbmNvZGVyKCkuZW5jb2RlKGNhbm9uaWNhbEpzb24ocmF3KSk7CiAgaWYgKGF3YWl0IHNoYTI1NkhleE9mKGNhbm9uaWNhbCkgIT09IGVudmVsb3BlLm1hbmlmZXN0U2hhMjU2KSByZXR1cm4gcmVqZWN0KCJtYW5pZmVzdCBkaWdlc3QiKTsKICBsZXQgdmFsaWQgPSBmYWxzZTsKICB0cnkgewogICAgY29uc3Qga2V5ID0gYXdhaXQgY3J5cHRvLnN1YnRsZS5pbXBvcnRLZXkoCiAgICAgICJyYXciLAogICAgICBmcm9tQmFzZTY0KGNoYW5uZWwudHJ1c3RlZEtleXNbZW52ZWxvcGUua2V5SWRdKS5zbGljZSgtMzIpLAogICAgICB7IG5hbWU6ICJFZDI1NTE5IiB9LAogICAgICBmYWxzZSwKICAgICAgWyJ2ZXJpZnkiXQogICAgKTsKICAgIHZhbGlkID0gYXdhaXQgY3J5cHRvLnN1YnRsZS52ZXJpZnkoCiAgICAgIHsgbmFtZTogIkVkMjU1MTkiIH0sCiAgICAgIGtleSwKICAgICAgZnJvbUJhc2U2NChlbnZlbG9wZS5zaWduYXR1cmVCYXNlNjQpLAogICAgICBjYW5vbmljYWwKICAgICk7CiAgfSBjYXRjaCB7CiAgICB2YWxpZCA9IGZhbHNlOwogIH0KICBpZiAoIXZhbGlkKSByZXR1cm4gcmVqZWN0KCJzaWduYXR1cmUiKTsKICBjb25zdCBtYW5pZmVzdCA9IHBhcnNlUmVsZWFzZU1hbmlmZXN0KHJhdyk7CiAgaWYgKG1hbmlmZXN0LmNoYW5uZWwgIT09IGNoYW5uZWwuY2hhbm5lbCkgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcigiTUFOSUZFU1RfSU5WQUxJRCIsICJSZWxlYXNlIGJlbG9uZ3MgdG8gYW5vdGhlciBjaGFubmVsLiIpOwogIHJldHVybiBtYW5pZmVzdDsKfQphc3luYyBmdW5jdGlvbiB2ZXJpZmllZE9iamVjdChieXRlcywgZXhwZWN0ZWQsIGNvZGUpIHsKICBpZiAoYnl0ZXMuYnl0ZUxlbmd0aCAhPT0gZXhwZWN0ZWQuc2l6ZSB8fCBhd2FpdCBzaGEyNTZIZXhPZihieXRlcykgIT09IGV4cGVjdGVkLnNoYTI1NikgewogICAgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcihjb2RlLCAiUmVsZWFzZSBvYmplY3QgZG9lcyBub3QgbWF0Y2ggdGhlIHNpZ25lZCBzaXplIGFuZCBkaWdlc3QuIik7CiAgfQogIGNvbnN0IHZhbHVlID0gcGFyc2VKc29uKGJ5dGVzLCBjb2RlKTsKICBpZiAoIWlzUmVjb3JkKHZhbHVlKSkgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcihjb2RlLCAiUmVsZWFzZSBvYmplY3QgaXMgbm90IGEgZG9jdW1lbnQuIik7CiAgcmV0dXJuIHZhbHVlOwp9CmFzeW5jIGZ1bmN0aW9uIHZlcmlmeVJlbGVhc2VBcnRpZmFjdChieXRlcywgbWFuaWZlc3QpIHsKICBjb25zdCB2YWx1ZSA9IGF3YWl0IHZlcmlmaWVkT2JqZWN0KGJ5dGVzLCBtYW5pZmVzdC5hcnRpZmFjdCwgIkFSVElGQUNUX0lOVkFMSUQiKTsKICBpZiAoIWhhc0V4YWN0S2V5cyh2YWx1ZSwgWyJzY2hlbWFWZXJzaW9uIiwgIndvcmtlclJldmlzaW9uIiwgImNvbXBhdGliaWxpdHlEYXRlIiwgIm1vZHVsZU5hbWUiLCAibW9kdWxlIl0pIHx8IHZhbHVlLnNjaGVtYVZlcnNpb24gIT09IDEgfHwgdmFsdWUud29ya2VyUmV2aXNpb24gIT09IG1hbmlmZXN0LndvcmtlclJldmlzaW9uIHx8IHZhbHVlLmNvbXBhdGliaWxpdHlEYXRlICE9PSBtYW5pZmVzdC5jb21wYXRpYmlsaXR5RGF0ZSB8fCB2YWx1ZS5tb2R1bGVOYW1lICE9PSBXT1JLRVJfTU9EVUxFX05BTUUgfHwgdHlwZW9mIHZhbHVlLm1vZHVsZSAhPT0gInN0cmluZyIgfHwgdmFsdWUubW9kdWxlLmxlbmd0aCA9PT0gMCkgewogICAgdGhyb3cgbmV3IFdvcmtlclJlbGVhc2VFcnJvcigiQVJUSUZBQ1RfSU5WQUxJRCIsICJXb3JrZXIgYXJ0aWZhY3QgZG9lcyBub3QgbWF0Y2ggaXRzIG1hbmlmZXN0LiIpOwogIH0KICByZXR1cm4gdmFsdWU7Cn0KYXN5bmMgZnVuY3Rpb24gdmVyaWZ5UmVsZWFzZU1pZ3JhdGlvbnMoYnl0ZXMsIG1hbmlmZXN0KSB7CiAgY29uc3QgdmFsdWUgPSBhd2FpdCB2ZXJpZmllZE9iamVjdChieXRlcywgbWFuaWZlc3QubWlncmF0aW9ucywgIk1JR1JBVElPTlNfSU5WQUxJRCIpOwogIGNvbnN0IGJhZCA9ICgpID0+IHsKICAgIHRocm93IG5ldyBXb3JrZXJSZWxlYXNlRXJyb3IoIk1JR1JBVElPTlNfSU5WQUxJRCIsICJNaWdyYXRpb24gbGlzdCBkb2VzIG5vdCBtYXRjaCBpdHMgY29udHJhY3QuIik7CiAgfTsKICBpZiAoIWhhc0V4YWN0S2V5cyh2YWx1ZSwgWyJzY2hlbWFWZXJzaW9uIiwgIndvcmtlclJldmlzaW9uIiwgIm1pZ3JhdGlvbnMiXSkgfHwgdmFsdWUuc2NoZW1hVmVyc2lvbiAhPT0gMSB8fCB2YWx1ZS53b3JrZXJSZXZpc2lvbiAhPT0gbWFuaWZlc3Qud29ya2VyUmV2aXNpb24gfHwgIUFycmF5LmlzQXJyYXkodmFsdWUubWlncmF0aW9ucykgfHwgdmFsdWUubWlncmF0aW9ucy5sZW5ndGggIT09IG1hbmlmZXN0Lm1pZ3JhdGlvbnMuY291bnQpIHJldHVybiBiYWQoKTsKICBjb25zdCBlbnRyaWVzID0gdmFsdWUubWlncmF0aW9uczsKICBjb25zdCBiYXNlbGluZSA9IGVudHJpZXMuZmluZEluZGV4KChlbnRyeSkgPT4gaXNSZWNvcmQoZW50cnkpICYmIGVudHJ5Lm5hbWUgPT09IFNFTEZfVVBEQVRFX0JBU0VMSU5FX01JR1JBVElPTik7CiAgaWYgKGJhc2VsaW5lIDwgMCkgcmV0dXJuIGJhZCgpOwogIGVudHJpZXMuZm9yRWFjaCgoZW50cnksIGluZGV4KSA9PiB7CiAgICBpZiAoIWlzUmVjb3JkKGVudHJ5KSB8fCB0eXBlb2YgZW50cnkubmFtZSAhPT0gInN0cmluZyIgfHwgIU1JR1JBVElPTl9OQU1FLnRlc3QoZW50cnkubmFtZSkgfHwgTnVtYmVyKGVudHJ5Lm5hbWUuc2xpY2UoMCwgNCkpICE9PSBpbmRleCArIDEgfHwgdHlwZW9mIGVudHJ5LnNoYTI1NiAhPT0gInN0cmluZyIgfHwgIVNIQTI1Ni50ZXN0KGVudHJ5LnNoYTI1NikpIHJldHVybiBiYWQoKTsKICAgIGNvbnN0IHN0YXRlbWVudHMgPSBlbnRyeS5zdGF0ZW1lbnRzOwogICAgaWYgKGluZGV4IDw9IGJhc2VsaW5lKSB7CiAgICAgIGlmICghaGFzRXhhY3RLZXlzKGVudHJ5LCBbIm5hbWUiLCAic2hhMjU2Il0pKSBiYWQoKTsKICAgICAgcmV0dXJuOwogICAgfQogICAgaWYgKCFoYXNFeGFjdEtleXMoZW50cnksIFsibmFtZSIsICJzaGEyNTYiLCAic3RhdGVtZW50cyJdKSB8fCAhQXJyYXkuaXNBcnJheShzdGF0ZW1lbnRzKSB8fCBzdGF0ZW1lbnRzLmxlbmd0aCA9PT0gMCB8fCBzdGF0ZW1lbnRzLnNvbWUoKHN0YXRlbWVudCkgPT4gdHlwZW9mIHN0YXRlbWVudCAhPT0gInN0cmluZyIgfHwgc3RhdGVtZW50LnRyaW0oKSA9PT0gIiIpKSBiYWQoKTsKICB9KTsKICByZXR1cm4gdmFsdWU7Cn0KCi8vIGNsb3VkZmxhcmUvbHVtZXBpbG90LWNsb3VkL3NyYy92cHMvYm9vdHN0cmFwVmVyaWZpZXIudHMKYXN5bmMgZnVuY3Rpb24gdmVyaWZ5Qm9vdHN0cmFwKGRpcmVjdG9yeSwgbW9kZSwgY2hhbm5lbCA9IFZQU19TRVJWRVJfUkVMRUFTRV9DSEFOTkVMKSB7CiAgY29uc3QgbWFuaWZlc3QgPSBhd2FpdCB2ZXJpZnlTaWduZWRSZWxlYXNlKGF3YWl0IHJlYWRGaWxlKGpvaW4oZGlyZWN0b3J5LCAibGF0ZXN0Lmpzb24iKSksIGF3YWl0IHJlYWRGaWxlKGpvaW4oZGlyZWN0b3J5LCAibGF0ZXN0LnNpZy5qc29uIikpLCBjaGFubmVsKTsKICBpZiAobWFuaWZlc3QuYmluZGluZ0NvbnRyYWN0ICE9PSBWUFNfU0VSVkVSX0JJTkRJTkdfQ09OVFJBQ1QpIHRocm93IG5ldyBFcnJvcigiUmVsZWFzZSB0YXJnZXRzIGFub3RoZXIgcHJvdmlkZXIiKTsKICBpZiAobW9kZSA9PT0gIm9iamVjdHMiKSB7CiAgICBjb25zdCBbYXJ0aWZhY3QsIG1pZ3JhdGlvbnNdID0gYXdhaXQgUHJvbWlzZS5hbGwoWwogICAgICByZWFkRmlsZShqb2luKGRpcmVjdG9yeSwgcmVsZWFzZUFydGlmYWN0UGF0aChtYW5pZmVzdC5hcnRpZmFjdC5zaGEyNTYpKSksCiAgICAgIHJlYWRGaWxlKGpvaW4oZGlyZWN0b3J5LCByZWxlYXNlTWlncmF0aW9uc1BhdGgobWFuaWZlc3QubWlncmF0aW9ucy5zaGEyNTYpKSkKICAgIF0pOwogICAgY29uc3QgdmVyaWZpZWQgPSBhd2FpdCB2ZXJpZnlSZWxlYXNlQXJ0aWZhY3QoYXJ0aWZhY3QsIG1hbmlmZXN0KTsKICAgIGF3YWl0IHZlcmlmeVJlbGVhc2VNaWdyYXRpb25zKG1pZ3JhdGlvbnMsIG1hbmlmZXN0KTsKICAgIGF3YWl0IHdyaXRlRmlsZShqb2luKGRpcmVjdG9yeSwgImluZGV4Lm1qcyIpLCB2ZXJpZmllZC5tb2R1bGUsIHsgZmxhZzogInd4IiwgbW9kZTogMzg0IH0pOwogIH0KICByZXR1cm4geyByZXZpc2lvbjogbWFuaWZlc3Qud29ya2VyUmV2aXNpb24sIGFydGlmYWN0U2hhMjU2OiBtYW5pZmVzdC5hcnRpZmFjdC5zaGEyNTYsIG1pZ3JhdGlvbnNTaGEyNTY6IG1hbmlmZXN0Lm1pZ3JhdGlvbnMuc2hhMjU2IH07Cn0KCi8vIGNsb3VkZmxhcmUvbHVtZXBpbG90LWNsb3VkL3NyYy92cHMvYm9vdHN0cmFwVmVyaWZ5LnRzCmFzeW5jIGZ1bmN0aW9uIG1haW4oKSB7CiAgY29uc3QgW21vZGUsIGRpcmVjdG9yeV0gPSBwcm9jZXNzLmFyZ3Yuc2xpY2UoMik7CiAgaWYgKCFkaXJlY3RvcnkgfHwgbW9kZSAhPT0gIm1hbmlmZXN0IiAmJiBtb2RlICE9PSAib2JqZWN0cyIpIHRocm93IG5ldyBFcnJvcigiRXhwZWN0ZWQgbWFuaWZlc3R8b2JqZWN0cyBhbmQgZGlyZWN0b3J5Iik7CiAgcHJvY2Vzcy5zdGRvdXQud3JpdGUoSlNPTi5zdHJpbmdpZnkoYXdhaXQgdmVyaWZ5Qm9vdHN0cmFwKGRpcmVjdG9yeSwgbW9kZSkpICsgIlxuIik7Cn0Kdm9pZCBtYWluKCkuY2F0Y2goKGVycm9yKSA9PiB7CiAgcHJvY2Vzcy5zdGRlcnIud3JpdGUoYGJvb3RzdHJhcCB2ZXJpZmljYXRpb24gZmFpbGVkOiAke1N0cmluZyhlcnJvcj8ubWVzc2FnZSA/PyBlcnJvcil9CmApOwogIHByb2Nlc3MuZXhpdENvZGUgPSAxOwp9KTsK
 BOOTSTRAP
 for name in latest.json latest.sig.json; do
-  if [[ -n "$FROM_DIR" ]]; then cp -- "$FROM_DIR/$name" "$TEMP/release/$name"; else
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$CHANNEL/$name" -o "$TEMP/release/$name" || { printf '%s\n' 'Release download failed; retry or use --from-dir with verified release files.' >&2; exit 1; }
+  if [[ -n "$FROM_DIR" ]]; then cp -- "$FROM_DIR/$name" "$TEMP/release/$name" || fail release_invalid "Missing release file: $name"; else
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 60 "$CHANNEL/$name" -o "$TEMP/release/$name" || fail release_invalid 'Release download failed; retry or use --from-dir with verified release files.'
   fi
 done
-INFO=$("$NODE" "$TEMP/bootstrap.mjs" manifest "$TEMP/release")
+INFO=$("$NODE" "$TEMP/bootstrap.mjs" manifest "$TEMP/release") || fail release_invalid 'The release could not be verified.'
 ARTIFACT=$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).artifactSha256)' "$INFO")
 MIGRATIONS=$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).migrationsSha256)' "$INFO")
 REVISION=$("$NODE" -e 'process.stdout.write(String(JSON.parse(process.argv[1]).revision))' "$INFO")
 for object in "$ARTIFACT.worker.json" "$MIGRATIONS.migrations.json"; do
-  if [[ -n "$FROM_DIR" ]]; then cp -- "$FROM_DIR/objects/$object" "$TEMP/release/objects/$object"; else
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$CHANNEL/objects/$object" -o "$TEMP/release/objects/$object" || { printf '%s\n' 'Release object download failed; retry or use --from-dir with verified release files.' >&2; exit 1; }
+  if [[ -n "$FROM_DIR" ]]; then cp -- "$FROM_DIR/objects/$object" "$TEMP/release/objects/$object" || fail release_invalid "Missing release file: $object"; else
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 60 "$CHANNEL/objects/$object" -o "$TEMP/release/objects/$object" || fail release_invalid 'Release object download failed; retry or use --from-dir with verified release files.'
   fi
 done
-"$NODE" "$TEMP/bootstrap.mjs" objects "$TEMP/release" >/dev/null
+"$NODE" "$TEMP/bootstrap.mjs" objects "$TEMP/release" >/dev/null || fail release_invalid 'The release could not be verified.'
+RELEASE_ID="r${REVISION}-${ARTIFACT:0:12}"
+ok "Release $RELEASE_ID" "release=$RELEASE_ID"
+step install.data 'Preparing the service user and data folder'
 CREATING=1
 printf 'LumePilot first installation in progress\n' > "$MARKER"
 if ! id -u lumepilot >/dev/null 2>&1; then useradd --system --home-dir "$DATA_ROOT" --shell /usr/sbin/nologin lumepilot; fi
 install -d -m 0755 -o lumepilot -g lumepilot "$RELEASE_ROOT" "$RELEASE_ROOT/releases"
 install -d -m 0700 -o lumepilot -g lumepilot "$DATA_ROOT" "$DATA_ROOT/host" "$DATA_ROOT/host/tls" "$DATA_ROOT/workspaces"
+ok 'Ready'
+step install.files 'Installing the server program'
 mv "$TEMP/node-v${NODE_VERSION}-linux-x64" "$RELEASE_ROOT/node"
 chown -R root:root "$RELEASE_ROOT/node"
 chmod -R go-w "$RELEASE_ROOT/node"
-RELEASE_ID="r${REVISION}-${ARTIFACT:0:12}"
 install -d -m 0700 -o lumepilot -g lumepilot "$RELEASE_ROOT/releases/$RELEASE_ID"
 install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/index.mjs" "$RELEASE_ROOT/releases/$RELEASE_ID/index.mjs"
 install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/latest.json" "$RELEASE_ROOT/releases/$RELEASE_ID/manifest.json"
@@ -239,11 +347,15 @@ install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/latest.json" "$RELEASE_
 install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/latest.sig.json" "$RELEASE_ROOT/releases/$RELEASE_ID/latest.sig.json"
 install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/objects/$ARTIFACT.worker.json" "$RELEASE_ROOT/releases/$RELEASE_ID/artifact.json"
 install -m 0600 -o lumepilot -g lumepilot "$TEMP/release/objects/$MIGRATIONS.migrations.json" "$RELEASE_ROOT/releases/$RELEASE_ID/migrations.json"
+ok "Installed $RELEASE_ID" "release=$RELEASE_ID"
+step install.certificate 'Creating the HTTPS certificate'
 if [[ "$HOST" =~ ^[0-9.]+$ ]]; then SAN="IP:$HOST"; else SAN="DNS:$HOST"; fi
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=lumepilot -addext "subjectAltName=$SAN" -keyout "$DATA_ROOT/host/tls/key.pem" -out "$DATA_ROOT/host/tls/cert.pem" >/dev/null 2>&1
 chmod 0600 "$DATA_ROOT/host/tls/key.pem" "$DATA_ROOT/host/tls/cert.pem"
 chown lumepilot:lumepilot "$DATA_ROOT/host/tls/key.pem" "$DATA_ROOT/host/tls/cert.pem"
 PIN=$(openssl x509 -in "$DATA_ROOT/host/tls/cert.pem" -outform DER | sha256sum | cut -d' ' -f1)
+ok 'Created'
+step install.register 'Registering the system service'
 PAIR_CODE=$("$RELEASE_ROOT/node/bin/node" --input-type=module - "$DATA_ROOT/host/host.json" "$HOST" "$PORT" "$PIN" "$RELEASE_ID" "$REVISION" <<'NODE'
 import { randomBytes, createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -276,12 +388,21 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
+ok 'Registered'
+step install.start 'Starting the system service'
 systemctl enable --now lumepilot.service
+ok 'Started'
+step install.health 'Checking service health'
 if ! wait_for_service "$RELEASE_ROOT/node/bin/node" "$PORT" "$PIN" "$HOST" request; then
   report_not_ready "$PORT"
+  machine 'error=service_not_ready'
   exit 1
 fi
+ok 'The service is running'
 CREATING=0
 rm -f -- "$MARKER"
 printf 'LumePilot is running on port %s.\n' "$PORT"
-printf 'Pairing code (keep private): %s\n' "$PAIR_CODE"
+if ((MACHINE)); then
+  machine "result=installed release=$RELEASE_ID port=$PORT pin=$PIN"
+  machine "pairing=$PAIR_CODE"
+else printf 'Pairing code (keep private): %s\n' "$PAIR_CODE"; fi
